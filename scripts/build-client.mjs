@@ -14,7 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const sourcePath = join(here, '..', 'client', 'index.js')
 const bundlePath = join(here, '..', 'client', 'bundle.js')
 const pkg = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8'))
-const source = readFileSync(sourcePath, 'utf8')
+const source = readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n')
 
 const banner = `/* Generated from client/index.js by scripts/build-client.mjs — do not edit by hand.
  * Regenerate with: npm run build:client
