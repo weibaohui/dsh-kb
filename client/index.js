@@ -1796,9 +1796,15 @@ function placeKbEntry(root, entry) {
       const last = family[family.length - 1]
       last.parentElement.insertBefore(entry, last.nextSibling)
     } else {
-      const row = button.closest('[class*="logoRow"]')
-      const base = (row && row.parentElement === root) ? row : button
-      root.insertBefore(entry, base.nextSibling)
+      const row = button.closest('[class*="logoRow"], [class*="newSessionRow"]')
+      let base = (row && row.parentElement === root) ? row : null
+      if (!base && button.parentElement === root) base = button
+      if (!base) {
+        const logo = root.querySelector('[class*="logoRow"]')
+        if (logo && logo.parentElement === root) base = logo
+      }
+      if (base) root.insertBefore(entry, base.nextSibling)
+      else root.appendChild(entry)
     }
   }
   return true
@@ -2411,8 +2417,10 @@ module.exports = {
     // 语言切换通过 ctx.locale.subscribe → notifyLocale 触发 useT 订阅者重渲染 + DOM 入口重刷。
     try {
       if (ctx.locale && typeof ctx.locale.register === 'function') {
-        ctx.locale.register(NS, 'zh', ZH)
-        ctx.locale.register(NS, 'en', EN)
+        // 用带两套基线词典的一次性注册，并把 disposer 挂到 ctx.effect：
+        // DSH 0.3 的 locale 服务按命名空间注册；插件热重载/重复 apply 时
+        // 旧的单语言注册不会自动释放，容易占用 (dshKb, zh/en) 导致回退到 EN。
+        ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'dsh-kb: locale dictionaries')
         const bound = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : null
         if (bound) t = makeT(bound)
         if (typeof ctx.locale.subscribe === 'function') {
