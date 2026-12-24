@@ -34,7 +34,40 @@ const name = 'dsh-kb'
 const inject = ['webServer', 'agents', 'agentDefaultModel', 'sessions', 'settings', 'llm', 'connection']
 const API_PREFIX = '/dsh-kb/api'
 
-const DEFAULT_AUTO = { enabled: true, provider: '', model: '', preset: '', timeoutMin: 20, maxAttempts: 2, sweepSec: 60 }
+// 插件自带的精简预设（dsh-kb#3 缺陷2）：只给蒸馏/反馈 bot 五件套，避免宿主默认预设 +
+// 全局 MCP 工具把请求头撑到 572KB/535 个工具，导致小窗口模型把蒸馏 prompt 挤出上下文。
+const KB_PRESET_ID = 'dsh-kb-bot'
+const LEAN_TOOL_NAMES = ['read', 'write', 'edit', 'glob', 'grep']
+const CONTEXT_BUDGET_RATIO = 0.75
+const KB_PRESET = {
+  id: KB_PRESET_ID,
+  name: 'dsh-kb 蒸馏',
+  description: 'dsh-kb 自动蒸馏/反馈专用精简预设（仅 read / write / edit / glob / grep）',
+  order: 900,
+  plugins: [
+    {
+      id: 'persona',
+      name: '@deepseek-ai/dsh-persona',
+      config: {
+        prefix: '你是 dsh-kb 的知识库加工 bot：按知识库 schema.md 约定读取素材、写入或修改 wiki 页面。只使用文件读写与检索工具。',
+        complete: true,
+        includeRuntimeContext: false,
+      },
+    },
+    {
+      id: 'tool-fs',
+      name: '@deepseek-ai/dsh-tool-fs',
+      config: { read: true, readImage: false, write: true, edit: true, applyPatch: false },
+    },
+    {
+      id: 'tool-fs-search',
+      name: '@deepseek-ai/dsh-tool-fs-search',
+      config: { sampleOverCapGlobResults: false },
+    },
+  ],
+}
+
+const DEFAULT_AUTO = { enabled: true, provider: '', model: '', preset: KB_PRESET_ID, timeoutMin: 20, maxAttempts: 2, sweepSec: 60 }
 
 /** dsh 数据根（与宿主一致：$DSH_HOME，缺省 ~/.dsh）。 */
 function dshHome() {
@@ -120,13 +153,219 @@ function debounce(fn, ms) {
 
 const nap = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/** 兼容读取宿主服务：优先 ctx.get（不要求 inject），测试假 ctx 可直接挂属性。 */
+function getService(ctx, name) {
+  if (!ctx) return undefined
+  try {
+    if (typeof ctx.get === 'function') {
+      const svc = ctx.get(name)
+      if (svc !== undefined) return svc
+    }
+  } catch { /* 服务未提供或未声明 inject */ }
+  try { return ctx[name] } catch { return undefined }
+}
+
+/** 与宿主 dsh-token-meter 同量级的保守 token 估算：UTF-8 字节 / 4（中文约 0.75 token/字）。 */
+function estimatePromptTokens(text) {
+  if (!text) return 0
+  return Math.ceil(Buffer.byteLength(String(text), 'utf8') / 4)
+}
+
+/**
+ * 注册插件自带的精简预设（dsh-kb-bot）。失败不阻塞插件加载：
+ * 蒸馏回退宿主默认预设，并由上下文预检兜底报配置错误。
+ */
+function createPresetRegistrar(ctx, logger) {
+  let disposed = false
+  let unregister = null
+  let ready = null
+  let error = null
+  const start = (hostCtx) => {
+    if (ready) return
+    const presets = getService(hostCtx, 'agentPresets')
+    if (!presets || typeof presets.register !== 'function') return
+    ready = (async () => {
+      try {
+        const dispose = await presets.register(KB_PRESET)
+        if (disposed) {
+          try { if (typeof dispose === 'function') await dispose() } catch { /* 已卸载 */ }
+          return false
+        }
+        unregister = dispose
+        return true
+      } catch (e) {
+        // 热更新竞态：旧实例的同名预设仍健康存在时直接复用，避免 duplicate 阻塞加载。
+        try {
+          if (typeof presets.resolve === 'function') {
+            const existing = await presets.resolve(KB_PRESET_ID)
+            if (existing && existing.id === KB_PRESET_ID && !existing.broken) return true
+          }
+        } catch { /* 继续按注册失败处理 */ }
+        error = String((e && e.message) || e)
+        logger.warn(`dsh-kb: 精简预设 ${KB_PRESET_ID} 注册失败（蒸馏将回退宿主默认预设）：${error}`)
+        return false
+      }
+    })()
+  }
+  start(ctx)
+  if (!ready && typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['agentPresets'], (childCtx) => { start(childCtx) })
+    } catch (e) {
+      logger.warn(`dsh-kb: 延迟注册精简预设失败：${(e && e.message) || e}`)
+    }
+  }
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => async () => {
+      disposed = true
+      const fn = unregister
+      unregister = null
+      if (typeof fn === 'function') {
+        try { await fn() } catch { /* 宿主卸载竞态 */ }
+      }
+    }, 'dsh-kb: kb preset')
+  }
+  return {
+    get ready() { return ready },
+    get error() { return error },
+  }
+}
+
+/** 给 agent 会话装配预设：设置里显式 preset 优先，缺省/失败回退精简预设，最后宿主默认。 */
+async function mountKbPreset({ ctx, agentCtx, readAuto, presetRegistrar, logger }) {
+  const presets = getService(agentCtx, 'agentPresets') || getService(ctx, 'agentPresets')
+  if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
+    return { id: null, mounted: false, lean: false }
+  }
+  if (presetRegistrar && presetRegistrar.ready) {
+    try { await Promise.race([presetRegistrar.ready, nap(3000).then(() => false)]) } catch { /* 注册失败走回退 */ }
+  }
+  const want = String(((readAuto && readAuto()) || {}).preset || '').trim()
+  const candidates = []
+  if (want) candidates.push(want)
+  if (!candidates.includes(KB_PRESET_ID)) candidates.push(KB_PRESET_ID)
+  candidates.push(undefined)
+  let lastErr = null
+  for (const cand of candidates) {
+    let resolved = null
+    try { resolved = await presets.resolve(cand) } catch (e) { lastErr = e; continue }
+    if (!resolved || !resolved.id) continue
+    if (resolved.broken) { lastErr = new Error(resolved.broken); continue }
+    try {
+      await presets.mount(agentCtx, resolved.id)
+      return { id: resolved.id, mounted: true, lean: resolved.id === KB_PRESET_ID }
+    } catch (e) {
+      lastErr = e
+      logger.warn(`dsh-kb: 预设 ${resolved.id} mount 失败，尝试回退：${(e && e.message) || e}`)
+    }
+  }
+  // 预设服务在位但所有候选都挂载失败：不能静默继续无工具会话。否则蒸馏会按
+  // 「no output」失败并消耗 attempts，反馈任务还会被误标 done；抛出
+  // ExecutorUnavailableError 让队列挂起等待配置修复（旧宿主无预设服务的兼容分支
+  // 在上方已提前返回，不受影响）。
+  const detail = lastErr ? ((lastErr && lastErr.message) || String(lastErr)) : '无可用候选预设'
+  logger.warn(`dsh-kb: 所有候选预设挂载失败（${detail}），挂起队列等待配置修复`)
+  throw new queueCore.ExecutorUnavailableError(
+    `无可用 agent 预设，会话将没有工具：${detail}`,
+    lastErr ? { cause: lastErr } : undefined,
+  )
+}
+
+/**
+ * 精简预设只保留 read/write/edit/glob/grep：宿主全局注册的 MCP 等工具仍会被
+ * agent 作用域继承，这里用 tools.restrict({ allow }) 显式收敛，避免 535 工具头回归。
+ */
+async function restrictLeanTools({ agentCtx, agent, logger }) {
+  const tools = getService(agentCtx, 'tools')
+  const systemPrompt = getService(agentCtx, 'systemPrompt')
+  if (!tools || typeof tools.restrict !== 'function' || !systemPrompt || typeof systemPrompt.assemble !== 'function') return null
+  try {
+    const scope = agent || agentCtx
+    const assembly = await systemPrompt.assemble({ scope, agent: scope })
+    const present = new Set()
+    for (const t of (assembly && Array.isArray(assembly.tools) ? assembly.tools : [])) {
+      if (t && typeof t.name === 'string') present.add(t.name)
+    }
+    const allow = LEAN_TOOL_NAMES.filter((n) => present.has(n))
+    if (allow.length > 0 && present.size > allow.length) tools.restrict({ allow })
+    return { allow, before: present.size }
+  } catch (e) {
+    logger.warn(`dsh-kb: 精简预设工具收敛失败（继续使用预设）：${(e && e.message) || e}`)
+    return null
+  }
+}
+
+/**
+ * 上下文预检（dsh-kb#3 缺陷2）：组装 system prompt + 工具 schema + 本轮 prompt，
+ * 与模型 contextWindow 比对；超出预算直接抛 ContextLimitError 挂起队列（不重试）。
+ * 任一宿主服务缺失或模型元数据无 contextWindow 时跳过，不阻塞旧宿主。
+ */
+async function checkContextBudget({ ctx, agentCtx, agent, selection, promptText, signal, logger, itemId, presetInfo }) {
+  const llm = getService(ctx, 'llm') || getService(agentCtx, 'llm')
+  if (!llm || typeof llm.resolveModelInfo !== 'function') return null
+  let info = null
+  try {
+    info = await llm.resolveModelInfo(selection.provider, selection.model, signal)
+  } catch (e) {
+    logger.warn(`dsh-kb: [${itemId}] 解析模型上下文失败（跳过上下文预检）：${(e && e.message) || e}`)
+    return null
+  }
+  const contextWindow = info && info.context && Number.isInteger(info.context.contextWindow) ? info.context.contextWindow : 0
+  if (!contextWindow) return null
+  const systemPrompt = getService(agentCtx, 'systemPrompt') || getService(ctx, 'systemPrompt')
+  if (!systemPrompt || typeof systemPrompt.assemble !== 'function') return null
+  let assembly = null
+  try {
+    const scope = agent || agentCtx
+    assembly = await systemPrompt.assemble({ scope, agent: scope, signal })
+  } catch (e) {
+    logger.warn(`dsh-kb: [${itemId}] 组装 system prompt 失败（跳过上下文预检）：${(e && e.message) || e}`)
+    return null
+  }
+  const sectionsText = ((assembly && assembly.sections) || [])
+    .map((s) => (s && typeof s.text === 'string' ? s.text : ''))
+    .join('\n\n')
+  const contextsText = ((assembly && assembly.contexts) || [])
+    .map((c) => (typeof c === 'string' ? c : JSON.stringify(c || '')))
+    .join('\n')
+  const tools = assembly && Array.isArray(assembly.tools) ? assembly.tools : []
+  const toolNames = tools.map((t) => (t && t.name) || '').filter(Boolean)
+  const systemTokens = estimatePromptTokens(sectionsText) + estimatePromptTokens(contextsText)
+  const toolsTokens = estimatePromptTokens(JSON.stringify(tools))
+  const promptTokens = estimatePromptTokens(promptText)
+  const estimated = systemTokens + toolsTokens + promptTokens + 64
+  const budget = Math.floor(contextWindow * CONTEXT_BUDGET_RATIO)
+  const meta = {
+    preset: presetInfo ? presetInfo.id : null,
+    toolCount: tools.length,
+    toolNames,
+    contextWindow,
+    budget,
+    estimated,
+    systemTokens,
+    toolsTokens,
+    promptTokens,
+  }
+  if (estimated > budget) {
+    const shown = toolNames.slice(0, 8).join(',') || '无'
+    throw new queueCore.ContextLimitError(
+      `上下文超限（配置错误）：预估请求 ~${estimated} token（system ${systemTokens} + tools ${toolsTokens}（${tools.length} 个：${shown}） + prompt ${promptTokens}）`
+      + `超过模型 ${selection.provider}/${selection.model} 上下文窗口 ${contextWindow} 的 ${Math.round(CONTEXT_BUDGET_RATIO * 100)}% 预算 ${budget}；`
+      + `请改用精简预设 ${KB_PRESET_ID} 或更大上下文模型`
+    )
+  }
+  logger.info(`dsh-kb: [${itemId}] 上下文预检通过：预估 ~${estimated} token / 预算 ${budget}（窗口 ${contextWindow}，tools=${tools.length}，preset=${meta.preset || '?'}）`)
+  return meta
+}
+
 /**
  * agent 会话执行器：一个条目一个新会话（kit runShareInProcess 形状）。
  * 返回 { tail }（模型可见回复全文，供 JSON 尾协议解析）；pages 由队列统一验证。
  */
-function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
+function createAgentRunner({ ctx, rootAbs, readAuto, logger, presetRegistrar }) {
   return async function run(item, { signal, root: itemRoot }) {
     const kbRoot = itemRoot || rootAbs
+    const promptText = queueCore.buildDistillPrompt(item, kbRoot)
     const agents = ctx.agents
     const adm = ctx.agentDefaultModel
     if (!agents || typeof agents.create !== 'function' || !adm || typeof adm.currentSelection !== 'function') {
@@ -143,6 +382,8 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
     // sessionId 必须每次尝试全新（宿主拒绝 create 已存在的会话；dsh-process 同款教训）
     const sessionId = `kb-distill-${item.id}-${Date.now().toString(36)}`
     let agent
+    let presetInfo = { id: null, mounted: false, lean: false }
+    let contextMeta = null
     try {
       const created = await agents.create({
         sessionId,
@@ -150,21 +391,21 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
         agentOptions: { provider: selection.provider, model: selection.model },
         // 关键：meta.agentPreset 只是会话头标签，不带任何工具——没有 preset mount
         // 的会话一个工具都没有，模型只能干说「我无法执行命令」（真机抓过）。
-        // 必须在 setup 里 mount 部署默认预设，和 web 网关/dsh-tasks 同款（dsh-tasks 原注释）。
-        // 设置里指定 preset（如精简预设）优先；未知/失败回退部署默认（dsh-kb#3：默认预设
-        // 535 个工具 572KB 头，小窗口模型会把蒸馏 prompt 挤出上下文）。
-        setup: async (agentCtx) => {
-          const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
-          if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') return
-          let resolved = null
-          const want = String(cfg.preset || '').trim()
-          if (want) { try { resolved = await presets.resolve(want) } catch { resolved = null } }
-          if (!resolved || !resolved.id) { try { resolved = await presets.resolve(undefined) } catch { resolved = null } }
-          if (resolved && resolved.id) await presets.mount(agentCtx, resolved.id)
+        // 必须在 setup 里 mount 预设：设置里显式 preset 优先，缺省用插件精简预设
+        // dsh-kb-bot（read/write/edit/glob/grep），避免宿主默认预设 + 全局 MCP 工具
+        // 把蒸馏 prompt 挤出上下文（dsh-kb#3：535 个工具 572KB 头）。
+        setup: async (agentCtx, setupAgent) => {
+          const hostAgent = setupAgent || agent || agentCtx
+          presetInfo = await mountKbPreset({ ctx, agentCtx, readAuto, presetRegistrar, logger })
+          if (presetInfo.lean) await restrictLeanTools({ agentCtx, agent: hostAgent, logger })
+          contextMeta = await checkContextBudget({
+            ctx, agentCtx, agent: hostAgent, selection, promptText, signal, logger, itemId: item.id, presetInfo,
+          })
         },
       })
       agent = created && created.agent
     } catch (e) {
+      if (e instanceof queueCore.ExecutorUnavailableError) throw e
       throw new queueCore.ExecutorUnavailableError(`agents.create 失败：${(e && e.message) || e}`)
     }
     if (!agent) throw new queueCore.ExecutorUnavailableError('agents.create 未返回会话')
@@ -182,7 +423,9 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
     }
 
     const firstSeq = agent.session.seq
-    logger.info(`dsh-kb: [${item.id}] 会话就绪 seq=${firstSeq} preset=${agent.session && agent.session.agentPreset}`)
+    const presetLabel = (agent.session && agent.session.agentPreset) || presetInfo.id || '?'
+    const ctxBrief = contextMeta ? ` est=${contextMeta.estimated}/${contextMeta.contextWindow}` : ''
+    logger.info(`dsh-kb: [${item.id}] 会话就绪 seq=${firstSeq} preset=${presetLabel}${ctxBrief}`)
     // 标题进会话列表（失败非致命）；回合来源必须是 plugin——插件上下文里 kind:'user'
     // 的 followup 会被宿主静默丢弃（dsh-process 同款教训，今日真机 E2E 验证）
     try { agent.session.append('session/title', { title: `KB 蒸馏 · ${item.rel.split('/').pop()}`, messageSeqs: [], source: { kind: 'user' } }) } catch (e) { logger.warn(`dsh-kb: [${item.id}] 标题失败：${(e && e.message) || e}`) }
@@ -209,6 +452,10 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
     // 事件泵：text-delta 增量（block-assembler 形状）；'text' 整块为旧形状兜底；
     // assistant/message 记录最终可见全文（JSON 尾协议从这里取，防流式输出被截断）；
     // tool/ 前缀事件计数（dsh-kb#3：全程 0 次 = 上下文超限/preset 过重被截断的指纹）。
+    // request/header 是宿主实际发出的请求头：记录真实工具数（DSH 0.3 CUA 会在
+    // 预检之后向 agent 自身作用域注入 cua_run_code，预检 assembly 看不到它）。
+    let headerTools = null
+    let headerBytes = null
     const pump = () => {
       for (const ev of eventList()) {
         if (ev.seq < firstSeq || seen.has(ev.seq)) continue
@@ -224,6 +471,9 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
           if (text.trim() !== '') finalText = text
         } else if (typeof ev.type === 'string' && ev.type.startsWith('tool/')) {
           toolCalls++
+        } else if (ev.type === 'request/header' && d.header && Array.isArray(d.header.tools)) {
+          headerTools = d.header.tools.length
+          try { headerBytes = JSON.stringify(d.header).length } catch { /* 仅诊断 */ }
         }
       }
     }
@@ -253,7 +503,7 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
       agent.followup({
         id: randomUUID(),
         role: 'user',
-        content: [{ type: 'text', text: queueCore.buildDistillPrompt(item, kbRoot) }],
+        content: [{ type: 'text', text: promptText }],
         source: { kind: 'plugin:dsh-kb' },
       })
       logger.info(`dsh-kb: [${item.id}] followup 已发，等 whenIdle…`)
@@ -280,7 +530,11 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
       for (const ev of list) {
         if (ev.type === 'assistant/chunk' && ev.data && ev.data.chunk) chunkTypes[ev.data.chunk.type] = (chunkTypes[ev.data.chunk.type] || 0) + 1
       }
+      const schemaCount = headerTools != null ? headerTools : (contextMeta ? contextMeta.toolCount : null)
       const diag = `ev=${list.length} [${hist}] chunks=${JSON.stringify(chunkTypes)} last=${last} out=${output.length}B fin=${finalText.length}B tools=${toolCalls}`
+        + ` preset=${presetLabel}${contextMeta ? ` est=${contextMeta.estimated}tok/${contextMeta.contextWindow}win` : ''}`
+        + (schemaCount != null ? ` toolsSchema=${schemaCount}` : '')
+        + (headerBytes != null ? ` headerBytes=${headerBytes}` : '')
         + `\nSAMPLE text-delta: ${samples.chunkText[0] || '-'}`
         + `\nSAMPLE message: ${samples.message[0] || '-'}`
         + `\nSAMPLE tool: ${samples.tool[0] || '-'}`
@@ -302,7 +556,7 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger }) {
  * 会话懒创建、宿主本次运行期内复用（会话列表只占一条「KB 反馈处理」）；
  * 与蒸馏队列各自串行——跨车道的 index/log 并发由 SKILL.md 的先读后写纪律兜底。
  */
-function createFeedbackWorker({ ctx, readAuto, logger }) {
+function createFeedbackWorker({ ctx, readAuto, logger, presetRegistrar }) {
   const tasks = []
   let agent = null            // 常驻会话句柄（宿主重启即失效，下个任务重建）
   let sessionId = null
@@ -346,20 +600,17 @@ function createFeedbackWorker({ ctx, readAuto, logger }) {
         sessionId,
         meta: { cwd: kbRoot },
         agentOptions: { provider: sel.provider, model: sel.model },
-        setup: async (agentCtx) => {
-          const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
-          if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') return
-          const want = String(readAuto().preset || '').trim()
-          let resolved = null
-          if (want) { try { resolved = await presets.resolve(want) } catch { resolved = null } }
-          if (!resolved || !resolved.id) { try { resolved = await presets.resolve(undefined) } catch { resolved = null } }
-          if (resolved && resolved.id) await presets.mount(agentCtx, resolved.id)
+        setup: async (agentCtx, setupAgent) => {
+          const hostAgent = setupAgent || agentCtx
+          const presetInfo = await mountKbPreset({ ctx, agentCtx, readAuto, presetRegistrar, logger })
+          if (presetInfo.lean) await restrictLeanTools({ agentCtx, agent: hostAgent, logger })
         },
       })
       agent = created && created.agent
     } catch (e) {
       agent = null
       sessionId = null
+      if (e instanceof queueCore.ExecutorUnavailableError) throw e
       throw new queueCore.ExecutorUnavailableError(`agents.create 失败：${(e && e.message) || e}`)
     }
     if (!agent) {
@@ -378,11 +629,18 @@ function createFeedbackWorker({ ctx, readAuto, logger }) {
 
   async function runOne(t) {
     const a = await ensureAgent(t.kbRoot)
+    const promptText = queueCore.buildFeedbackPrompt(t)
+    const sel = selectionOf()
+    if (a && a.ctx && sel) {
+      await checkContextBudget({
+        ctx, agentCtx: a.ctx, agent: a, selection: sel, promptText, logger, itemId: t.runId,
+      })
+    }
     t.sessionId = sessionId
     a.followup({
       id: randomUUID(),
       role: 'user',
-      content: [{ type: 'text', text: queueCore.buildFeedbackPrompt(t) }],
+      content: [{ type: 'text', text: promptText }],
       source: { kind: 'plugin:dsh-kb' },
     })
     logger.info(`dsh-kb: [${t.runId}] 反馈已发常驻会话，处理 ${t.rel}`)
@@ -433,11 +691,16 @@ module.exports = {
   version: core.VERSION,
   Config,
   createAgentRunner,
+  KB_PRESET_ID,
+  KB_PRESET,
+  LEAN_TOOL_NAMES,
+  estimatePromptTokens,
 
   apply(ctx, config = {}) {
     const logger = ctx.logger || { info() {}, warn() {}, error() {} }
     const webServer = ctx.webServer
     const root = core.defaultRoot()
+    const presetRegistrar = createPresetRegistrar(ctx, logger)
 
     try {
       fs.mkdirSync(root, { recursive: true })
@@ -501,7 +764,7 @@ module.exports = {
         return k ? k.root : null
       },
       ledgerFile,
-      runner: createAgentRunner({ ctx, rootAbs, readAuto, logger }),  // runner 内部按 item.kbId 取根
+      runner: createAgentRunner({ ctx, rootAbs, readAuto, logger, presetRegistrar }),  // runner 内部按 item.kbId 取根
       logger,
       getLimits: () => { const a = readAuto(); return { timeoutMs: a.timeoutMin * 60 * 1000, maxAttempts: a.maxAttempts } },
       isPaused: () => readAuto().enabled !== true,
@@ -511,7 +774,7 @@ module.exports = {
     queue.kick()
 
     // 反馈后台 worker（串行；执行器缺席时路由降级为「写入输入框」）
-    const feedbackWorker = createFeedbackWorker({ ctx, readAuto, logger })
+    const feedbackWorker = createFeedbackWorker({ ctx, readAuto, logger, presetRegistrar })
     queue.kick()
 
     // raw/ 监视（200ms 防抖）：主库 + 每个素材库各一个；watcher 不可靠的文件系统由 sweep 覆盖
@@ -560,8 +823,10 @@ module.exports = {
     ctx.effect(() => () => { if (sweepTimer) clearTimeout(sweepTimer) }, 'dsh-kb: sweep timer')
 
     if (webServer && typeof webServer.register === 'function') {
-      ctx.effect(() => {
-        webServer.register({
+      // 必须把 webServer.register() 的注销函数返回给 ctx.effect，否则插件卸载
+      // （市场热更新/重载）后前缀路由残留，新实例注册同名 prefix 必报
+      // webserver: duplicate prefix route "/dsh-kb/api"（dsh-kb#4）。
+      ctx.effect(() => webServer.register({
           kind: 'prefix',
           path: API_PREFIX,
           handler: async (req, res) => {
@@ -851,8 +1116,7 @@ module.exports = {
               try { sendJson(res, 500, { ok: false, error: String((e && e.message) || e) }) } catch {}
             }
           },
-        })
-      }, 'dsh-kb: kb api route')
+        }), 'dsh-kb: kb api route')
     } else {
       logger.warn('dsh-kb: webServer 不可用，知识库 API 未注册')
     }

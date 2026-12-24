@@ -79,7 +79,9 @@ file-share 管**会话工作区**的文件（跟着会话 cwd 走）；dsh-kb �
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.7.15 | 0.1.7-rc.2 | 当前版本；修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
+| 0.7.20 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 当前版本（验证日期 2026-12-24）；修 #3 自动蒸馏 no output（raw 编码探测转码副本、精简预设 `dsh-kb-bot` + 上下文预检、0 工具调用归因、tail 静默期采集、分片上限 200；所有候选预设挂载失败时按执行器不可用挂起队列而非无工具继续）、#4 热更新重复路由（`ctx.effect` 返回 register 注销函数）、#5 DSH 0.3 全接口 400（兼容移除的 `requestRejection`，交由宿主鉴权）。`npm run check` + `npm test` 91/91 通过；三版隔离 DSH 实测 `/dsh-kb/api/status` 认证后 200、未认证 401、精简预设生效：0.2.2 请求头 4086 B / 5 工具，0.3 因宿主 CUA 注入 `cua_run_code`（`tools.restrict` 无法屏蔽）为 8767 B / 6 工具（隔离环境无 API key，未跑真实 LLM 蒸馏） |
+| 0.7.19 | 0.1.7-rc.2 | 自动蒸馏 / tail 采集 / 分片模式；DSH 0.3 上接口 400（#5），热更新撞重复路由（#4） |
+| 0.7.15 | 0.1.7-rc.2 | 修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
 | 0.7.12 | 0.1.7-rc.2 | 去除 FDE 专用表述，定位为通用团队知识库 |
 | 0.7.11 | 0.1.7-rc.2 | 适配 0.1.7 settings 模型（导出 volatile `Config`，`ctx.settings.update` 持久化），面板改动重启不再丢失 |
 | 0.7.10 | 0.1.7-rc.2 | 当前版本，已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
@@ -87,3 +89,5 @@ file-share 管**会话工作区**的文件（跟着会话 cwd 走）；dsh-kb �
 | 0.7.8 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
 
 > **发版约定**：每次发布新版本时，请在上表追加一行，记录该插件版本实际验证所用的 `@deepseek-ai/dsh` 版本。`package.json` 的 `engines.dsh` 声明最低支持版本；本表记录实际验证版本，二者配合使用。
+>
+> **发版步骤**：`.github/workflows/publish.yml` 由 GitHub Release（published）触发，并强制校验 release tag 与 `package.json` 的 version 一致。若版本已在 PR 中预先递增（如本次 `0.7.20`），**不要**再执行 `npm version patch`（否则会变成下一个版本）；合并后直接执行 `gh release create v0.7.20 --target main --generate-notes` 即可。若 PR 未递增版本，则先 `npm version patch && git push --follow-tags`，再 `gh release create vX.Y.Z --target main --generate-notes`。
