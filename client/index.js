@@ -480,10 +480,13 @@ const EN = {
   recentSub: 'tail of log.md — click a path to jump',
 }
 
-/** t(key, vars)：bound 读当前激活语言；缺席回退 EN→ZH→key（对齐 dsh-process makeT）。 */
-function makeT(bound) {
+/** t(key, vars)：按 DSH 当前 active locale 选词典（zh→ZH，其他→EN）；locale 缺失时跟随浏览器语言。 */
+function makeT(readLocale) {
   return (key, vars) => {
-    let out = (bound && bound(key)) || EN[key] || ZH[key] || key
+    let active = ''
+    try { active = String((readLocale && readLocale()) || '').toLowerCase() } catch {}
+    const dict = active.startsWith('zh') ? ZH : EN
+    let out = dict[key] || EN[key] || ZH[key] || key
     if (vars) for (const [k, v] of Object.entries(vars)) out = out.split('{' + k + '}').join(String(v))
     return out
   }
@@ -1796,9 +1799,15 @@ function placeKbEntry(root, entry) {
       const last = family[family.length - 1]
       last.parentElement.insertBefore(entry, last.nextSibling)
     } else {
-      const row = button.closest('[class*="logoRow"]')
-      const base = (row && row.parentElement === root) ? row : button
-      root.insertBefore(entry, base.nextSibling)
+      const row = button.closest('[class*="logoRow"], [class*="newSessionRow"]')
+      let base = (row && row.parentElement === root) ? row : null
+      if (!base && button.parentElement === root) base = button
+      if (!base) {
+        const logo = root.querySelector('[class*="logoRow"]')
+        if (logo && logo.parentElement === root) base = logo
+      }
+      if (base) root.insertBefore(entry, base.nextSibling)
+      else root.appendChild(entry)
     }
   }
   return true
@@ -2406,21 +2415,30 @@ module.exports = {
     if (slots === undefined) return
     // 不 return 任何值（cordis-plugin-loader 把 apply 返回值当 disposable/effect）。
 
-    // i18n：注册 zh/en 词典并绑定 t（对齐 dsh-process / dsh-skill-explorer）。
-    // bound 在调用时读当前激活语言，所以组件每次重渲染都拿到新文案；
+    // i18n：注册 zh/en 词典，并按当前 active locale 直接选择词典。
+    // 不依赖 bind(NS) 的返回值：DSH 0.3 下该返回值会落回 EN，导致中文界面显示英文。
     // 语言切换通过 ctx.locale.subscribe → notifyLocale 触发 useT 订阅者重渲染 + DOM 入口重刷。
+    const readLocale = () => {
+      try {
+        const snap = ctx.locale && typeof ctx.locale.getLocale === 'function' ? ctx.locale.getLocale() : null
+        if (snap && typeof snap.active === 'string' && snap.active) return snap.active
+      } catch {}
+      try { if (typeof navigator !== 'undefined' && navigator.language) return navigator.language } catch {}
+      return 'en'
+    }
+    t = makeT(readLocale)
     try {
       if (ctx.locale && typeof ctx.locale.register === 'function') {
-        ctx.locale.register(NS, 'zh', ZH)
-        ctx.locale.register(NS, 'en', EN)
-        const bound = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : null
-        if (bound) t = makeT(bound)
+        // 用带两套基线词典的一次性注册，并把 disposer 挂到 ctx.effect：
+        // DSH 0.3 的 locale 服务按命名空间注册；插件热重载/重复 apply 时
+        // 旧的单语言注册不会自动释放，容易占用 (dshKb, zh/en) 导致回退到 EN。
+        ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'dsh-kb: locale dictionaries')
         if (typeof ctx.locale.subscribe === 'function') {
           // 语言切换由 locale 服务回调 notifyLocale：自增 localeVersion（驱动 useT/useSyncExternalStore 重渲染）
           // + 通知 localeListeners（DOM 入口 applyLabel 等）。必须以方法调用 ctx.locale.subscribe(fn) 触发，
           // 裸赋值 localeSubscribe = ctx.locale.subscribe 会丢 this、回调时 this.listeners 抛 TypeError（0.7.7 回归）。
           try { ctx.locale.subscribe(notifyLocale) } catch (e) { console.error('[dsh-kb] locale subscribe:', e) }
-          // 立即通知一次：让已挂载的 DOM 入口和 CSS 变量用 bound（而非兜底词典）刷新
+          // 立即通知一次：让已挂载的 DOM 入口和 CSS 变量用当前 locale 词典刷新
           notifyLocale()
         }
       }

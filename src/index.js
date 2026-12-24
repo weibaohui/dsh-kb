@@ -567,7 +567,12 @@ module.exports = {
           handler: async (req, res) => {
             // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
             // 加浏览器认证，防止本机任意网页跨站调用。
-            const rejection = ctx.connection.requestRejection(req)
+            // DSH 0.3 的 ctx.connection 已无 requestRejection（由 webServer 的默认
+            // auth=required + connection 的 webserver/authorize 钩子统一把关）；
+            // 旧版 DSH 仍保留调用，缺失时交给宿主鉴权。
+            const rejection = ctx.connection && typeof ctx.connection.requestRejection === 'function'
+              ? ctx.connection.requestRejection(req)
+              : undefined
             if (rejection !== undefined) {
               res.writeHead(rejection)
               res.end()
