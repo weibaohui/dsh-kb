@@ -18,7 +18,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const logger = { info() {}, warn() {}, error() {} }
 
 /** 假 agent：事件时间线可编排，snapshotEvents 与宿主 0.1.5+ 形状一致。 */
-function fakeAgent({ lateDelayMs = 400, withTool = true } = {}) {
+function fakeAgent({ lateDelayMs = 400, withTool = true, headerTools = 0 } = {}) {
   const events = []
   let seq = 0
   const push = (type, data) => events.push({ seq: ++seq, type, data })
@@ -27,8 +27,15 @@ function fakeAgent({ lateDelayMs = 400, withTool = true } = {}) {
   ]
   if (withTool) lateBatch.push(['tool/call', { call: { tool: 'read_file' } }])
   const agent = {
+    followupCount: 0,
     session: { seq: 0, agentPreset: 'test', append() {}, snapshotEvents: () => events.slice() },
     followup() {
+      this.followupCount++
+      if (headerTools > 0) {
+        push('request/header', {
+          header: { tools: Array.from({ length: headerTools }, (_, i) => ({ name: i === 0 ? 'cua_run_code' : `tool${i}` })) },
+        })
+      }
       push('assistant/chunk', { chunk: { type: 'text-delta', text: '开工…' } })
       // 复现竞态：whenIdle 已返回，末批事件（含 JSON 结论尾）lateDelayMs 后才入列
       setTimeout(() => { for (const [type, data] of lateBatch) push(type, data) }, lateDelayMs)
@@ -80,9 +87,15 @@ const LEAN_SCHEMAS = [
   { name: 'grep', description: 'Search file contents', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
 ]
 
-function makeHostCtx({ contextWindow = 128000, extraTools = [], presetBehavior = {} } = {}) {
+function makeHostCtx({
+  contextWindow = 128000,
+  extraTools = [],
+  presetBehavior = {},
+  withPresetService = true,
+  headerTools = 0,
+} = {}) {
   let visibleTools = LEAN_SCHEMAS.concat(extraTools).map((t) => ({ ...t }))
-  const calls = { mounted: [], restricted: [], assembled: 0, unregistered: false }
+  const calls = { mounted: [], restricted: [], assembled: 0, unregistered: false, agent: null }
   const agentCtx = {
     get(name) {
       if (name === 'tools') {
@@ -115,15 +128,21 @@ function makeHostCtx({ contextWindow = 128000, extraTools = [], presetBehavior =
       if (wanted === KB_PRESET_ID || wanted === 'standard' || wanted === 'custom') return { id: wanted }
       throw new Error(`unknown preset: ${wanted}`)
     },
-    mount: async (ctx, id) => { calls.mounted.push(id); return { id } },
+    mount: async (ctx, id) => {
+      calls.mounted.push(id)
+      const fail = presetBehavior.mountFail && presetBehavior.mountFail[id]
+      if (fail) throw new Error(fail)
+      return { id }
+    },
   }
   const ctx = {
     agents: {
       create: async (opts) => {
         const agent = {
-          ...fakeAgent({ lateDelayMs: 20 }),
+          ...fakeAgent({ lateDelayMs: 20, headerTools }),
           ctx: agentCtx,
         }
+        calls.agent = agent
         agent.session = { ...agent.session, agentPreset: null }
         await opts.setup(agentCtx, agent)
         return { agent }
@@ -132,7 +151,7 @@ function makeHostCtx({ contextWindow = 128000, extraTools = [], presetBehavior =
     agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
     sessions: { flush: async () => {} },
     get(name) {
-      if (name === 'agentPresets') return presets
+      if (name === 'agentPresets') return withPresetService ? presets : undefined
       if (name === 'llm') return { resolveModelInfo: async () => ({ context: { contextWindow } }) }
       return undefined
     },
@@ -182,4 +201,55 @@ test('runner：上下文超限抛 ContextLimitError（不进入 followup、不�
   )
   assert.strictEqual(item.sessionId, undefined)
   assert.ok(calls.mounted.includes(KB_PRESET_ID))
+})
+
+test('runner：所有候选预设都挂载失败 → 抛 ExecutorUnavailableError（保留最后错误、不 followup）', async () => {
+  const { ctx, calls } = makeHostCtx({
+    presetBehavior: { mountFail: { [KB_PRESET_ID]: 'lean mount failed', standard: 'default mount failed' } },
+  })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const item = { id: 'dq-allfail', rel: 'raw/allfail.md', kbId: 'main' }
+  await assert.rejects(
+    () => run(item, { signal: null, root: ROOT }),
+    (e) => e instanceof queueCore.ExecutorUnavailableError
+      && /default mount failed/.test(e.message)
+      && e.cause instanceof Error
+      && e.cause.message === 'default mount failed'
+  )
+  assert.deepStrictEqual(calls.mounted, [KB_PRESET_ID, 'standard'])
+  assert.strictEqual(item.sessionId, undefined, '无可用预设时不应回填 sessionId')
+  assert.strictEqual(calls.agent.followupCount, 0, '挂载失败不得进入 followup')
+})
+
+test('runner：精简预设 mount 失败但宿主默认预设挂载成功 → 正常返回（fallback-success）', async () => {
+  const { ctx, calls } = makeHostCtx({
+    presetBehavior: { mountFail: { [KB_PRESET_ID]: 'lean mount failed' } },
+  })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const item = { id: 'dq-fallback-mount', rel: 'raw/fm.md', kbId: 'main' }
+  const res = await run(item, { signal: null, root: ROOT })
+  assert.deepStrictEqual(calls.mounted, [KB_PRESET_ID, 'standard'])
+  assert.strictEqual(calls.restricted.length, 0, '回退到宿主预设后不得套用精简 allow 列表')
+  assert.ok(item.sessionId && item.sessionId.startsWith('kb-distill-'))
+  assert.ok(res.tail.includes('{"pages"'))
+  assert.ok(res.diag.includes('preset=standard'))
+})
+
+test('runner：旧宿主无 agentPresets 服务 → 兼容路径继续运行（不抛错、不 restrict）', async () => {
+  const { ctx, calls } = makeHostCtx({ withPresetService: false })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const item = { id: 'dq-oldhost', rel: 'raw/old.md', kbId: 'main' }
+  const res = await run(item, { signal: null, root: ROOT })
+  assert.deepStrictEqual(calls.mounted, [])
+  assert.strictEqual(calls.restricted.length, 0)
+  assert.ok(item.sessionId && item.sessionId.startsWith('kb-distill-'))
+  assert.ok(res.tail.includes('{"pages"'))
+})
+
+test('runner：diag 的 toolsSchema 取 request/header 实际工具数（0.3 CUA 注入不误报 5）', async () => {
+  const { ctx } = makeHostCtx({ headerTools: 6 })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const res = await run({ id: 'dq-header', rel: 'raw/h.md', kbId: 'main' }, { signal: null, root: ROOT })
+  assert.ok(res.diag.includes('toolsSchema=6'), `diag 应报实际 6 个工具：${res.diag}`)
+  assert.ok(res.diag.includes('headerBytes='), 'diag 应带实际请求头字节数')
 })

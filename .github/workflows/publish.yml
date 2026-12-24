@@ -3,10 +3,16 @@ name: publish
 # 通过 GitHub Release 发布 npm：创建 Release（published）→ 校验 + 测试 → npm publish。
 # 打 tag 不会触发发布；release 的 tag 必须与 package.json version 一致。
 #
-# 发版流程：
+# 发版流程（版本已在 PR 中预先递增，如 0.7.20）：
+#   合并 PR 后直接打 Release（不要再执行 npm version patch，否则会变成下一个版本）：
+#   gh release create vX.Y.Z --target main --generate-notes
+#
+# 若本次 PR 未递增 package.json version，则先递增再发布：
 #   npm version patch          # bump + commit + tag
 #   git push --follow-tags
-#   gh release create vX.Y.Z --generate-notes   # 或网页 Create release → 触发本 workflow
+#   gh release create vX.Y.Z --target main --generate-notes   # 或网页 Create release
+#
+# 两种方式都会触发本 workflow；release tag 必须与 package.json version 一致。
 #
 # 发布走 npm Trusted Publishing（npmjs 包设置里绑定了本仓库 + 本 workflow）：
 # OIDC 身份直发，无需 NPM_TOKEN secret。

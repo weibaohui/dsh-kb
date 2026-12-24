@@ -259,8 +259,16 @@ async function mountKbPreset({ ctx, agentCtx, readAuto, presetRegistrar, logger 
       logger.warn(`dsh-kb: 预设 ${resolved.id} mount 失败，尝试回退：${(e && e.message) || e}`)
     }
   }
-  logger.warn(`dsh-kb: 无可用 agent 预设（${lastErr ? (lastErr.message || lastErr) : 'unknown'}），会话将没有工具`)
-  return { id: null, mounted: false, lean: false }
+  // 预设服务在位但所有候选都挂载失败：不能静默继续无工具会话。否则蒸馏会按
+  // 「no output」失败并消耗 attempts，反馈任务还会被误标 done；抛出
+  // ExecutorUnavailableError 让队列挂起等待配置修复（旧宿主无预设服务的兼容分支
+  // 在上方已提前返回，不受影响）。
+  const detail = lastErr ? ((lastErr && lastErr.message) || String(lastErr)) : '无可用候选预设'
+  logger.warn(`dsh-kb: 所有候选预设挂载失败（${detail}），挂起队列等待配置修复`)
+  throw new queueCore.ExecutorUnavailableError(
+    `无可用 agent 预设，会话将没有工具：${detail}`,
+    lastErr ? { cause: lastErr } : undefined,
+  )
 }
 
 /**
@@ -444,6 +452,10 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger, presetRegistrar }) 
     // 事件泵：text-delta 增量（block-assembler 形状）；'text' 整块为旧形状兜底；
     // assistant/message 记录最终可见全文（JSON 尾协议从这里取，防流式输出被截断）；
     // tool/ 前缀事件计数（dsh-kb#3：全程 0 次 = 上下文超限/preset 过重被截断的指纹）。
+    // request/header 是宿主实际发出的请求头：记录真实工具数（DSH 0.3 CUA 会在
+    // 预检之后向 agent 自身作用域注入 cua_run_code，预检 assembly 看不到它）。
+    let headerTools = null
+    let headerBytes = null
     const pump = () => {
       for (const ev of eventList()) {
         if (ev.seq < firstSeq || seen.has(ev.seq)) continue
@@ -459,6 +471,9 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger, presetRegistrar }) 
           if (text.trim() !== '') finalText = text
         } else if (typeof ev.type === 'string' && ev.type.startsWith('tool/')) {
           toolCalls++
+        } else if (ev.type === 'request/header' && d.header && Array.isArray(d.header.tools)) {
+          headerTools = d.header.tools.length
+          try { headerBytes = JSON.stringify(d.header).length } catch { /* 仅诊断 */ }
         }
       }
     }
@@ -515,8 +530,11 @@ function createAgentRunner({ ctx, rootAbs, readAuto, logger, presetRegistrar }) 
       for (const ev of list) {
         if (ev.type === 'assistant/chunk' && ev.data && ev.data.chunk) chunkTypes[ev.data.chunk.type] = (chunkTypes[ev.data.chunk.type] || 0) + 1
       }
+      const schemaCount = headerTools != null ? headerTools : (contextMeta ? contextMeta.toolCount : null)
       const diag = `ev=${list.length} [${hist}] chunks=${JSON.stringify(chunkTypes)} last=${last} out=${output.length}B fin=${finalText.length}B tools=${toolCalls}`
-        + ` preset=${presetLabel}${contextMeta ? ` est=${contextMeta.estimated}tok/${contextMeta.contextWindow}win toolsSchema=${contextMeta.toolCount}` : ''}`
+        + ` preset=${presetLabel}${contextMeta ? ` est=${contextMeta.estimated}tok/${contextMeta.contextWindow}win` : ''}`
+        + (schemaCount != null ? ` toolsSchema=${schemaCount}` : '')
+        + (headerBytes != null ? ` headerBytes=${headerBytes}` : '')
         + `\nSAMPLE text-delta: ${samples.chunkText[0] || '-'}`
         + `\nSAMPLE message: ${samples.message[0] || '-'}`
         + `\nSAMPLE tool: ${samples.tool[0] || '-'}`
