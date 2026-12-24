@@ -243,6 +243,8 @@ const ZH = {
   settingsEnable: '启用自动蒸馏',
   settingsProvider: 'Provider',
   settingsModel: 'Model',
+  settingsPreset: '蒸馏预设',
+  settingsPresetPh: '留空用内置精简预设 dsh-kb-bot',
   settingsTimeout: '单条目超时（分钟）',
   settingsMaxAttempts: '失败重试上限',
   settingsSweep: '兜底扫描周期（秒）',
@@ -462,6 +464,8 @@ const EN = {
   settingsEnable: 'Enable auto-distill',
   settingsProvider: 'Provider',
   settingsModel: 'Model',
+  settingsPreset: 'Distill preset',
+  settingsPresetPh: 'Leave empty for built-in dsh-kb-bot',
   settingsTimeout: 'Per-item timeout (minutes)',
   settingsMaxAttempts: 'Max retry on failure',
   settingsSweep: 'Fallback sweep interval (seconds)',
@@ -1938,6 +1942,7 @@ function KbSettingsSection() {
         enabled: d.settings.enabled !== false,
         provider: d.settings.provider || '',
         model: d.settings.model || '',
+        preset: d.settings.preset || '',
         timeoutMin: d.settings.timeoutMin,
         maxAttempts: d.settings.maxAttempts,
         sweepSec: d.settings.sweepSec,
@@ -1990,7 +1995,7 @@ function KbSettingsSection() {
     setSaving(true)
     try {
       const d = await readJson(await fetch(`${API}/autodistill`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(st) }))
-      setSt({ enabled: d.settings.enabled !== false, provider: d.settings.provider || '', model: d.settings.model || '', timeoutMin: d.settings.timeoutMin, maxAttempts: d.settings.maxAttempts, sweepSec: d.settings.sweepSec })
+      setSt({ enabled: d.settings.enabled !== false, provider: d.settings.provider || '', model: d.settings.model || '', preset: d.settings.preset || '', timeoutMin: d.settings.timeoutMin, maxAttempts: d.settings.maxAttempts, sweepSec: d.settings.sweepSec })
       setRoute(d.route)
       setMsg(tt('settingsSaved'))
     } catch (e) { setMsg(tt('settingsSaveFail') + ((e && e.message) || e)) }
@@ -2003,6 +2008,7 @@ function KbSettingsSection() {
     row(tt('settingsEnable'), h('input', { type: 'checkbox', checked: st.enabled === true, onChange: set('enabled') })),
     row(tt('settingsProvider'), providerSelect),
     row(tt('settingsModel'), modelControl),
+    row(tt('settingsPreset'), h('input', { className: 'kb-set-input', type: 'text', value: st.preset || '', placeholder: tt('settingsPresetPh'), onChange: set('preset') })),
     row(tt('settingsTimeout'), h('input', { className: 'kb-set-input', type: 'number', value: st.timeoutMin == null ? '' : st.timeoutMin, onChange: set('timeoutMin') })),
     row(tt('settingsMaxAttempts'), h('input', { className: 'kb-set-input', type: 'number', value: st.maxAttempts == null ? '' : st.maxAttempts, onChange: set('maxAttempts') })),
     row(tt('settingsSweep'), h('input', { className: 'kb-set-input', type: 'number', value: st.sweepSec == null ? '' : st.sweepSec, onChange: set('sweepSec') })),

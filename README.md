@@ -79,7 +79,9 @@ file-share 管**会话工作区**的文件（跟着会话 cwd 走）；dsh-kb �
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.7.15 | 0.1.7-rc.2 | 当前版本；修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
+| 0.7.20 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 当前版本（验证日期 2026-12-24）；修 #3 自动蒸馏 no output（raw 编码探测转码副本、精简预设 `dsh-kb-bot` + 上下文预检、0 工具调用归因、tail 静默期采集、分片上限 200）、#4 热更新重复路由（`ctx.effect` 返回 register 注销函数）、#5 DSH 0.3 全接口 400（兼容移除的 `requestRejection`，交由宿主鉴权）。`npm run check` + `npm test` 87/87 通过；三版隔离 DSH 实测 `/dsh-kb/api/status` 认证后 200、未认证 401、精简预设生效（隔离环境无 API key，未跑真实 LLM 蒸馏） |
+| 0.7.19 | 0.1.7-rc.2 | 自动蒸馏 / tail 采集 / 分片模式；DSH 0.3 上接口 400（#5），热更新撞重复路由（#4） |
+| 0.7.15 | 0.1.7-rc.2 | 修复降级路径 Config 导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
 | 0.7.12 | 0.1.7-rc.2 | 去除 FDE 专用表述，定位为通用团队知识库 |
 | 0.7.11 | 0.1.7-rc.2 | 适配 0.1.7 settings 模型（导出 volatile `Config`，`ctx.settings.update` 持久化），面板改动重启不再丢失 |
 | 0.7.10 | 0.1.7-rc.2 | 当前版本，已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |

@@ -11,7 +11,8 @@
 const test = require('node:test')
 const assert = require('node:assert')
 
-const { createAgentRunner } = require('../src/index')
+const { createAgentRunner, KB_PRESET_ID, LEAN_TOOL_NAMES } = require('../src/index')
+const queueCore = require('../src/queue')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const logger = { info() {}, warn() {}, error() {} }
@@ -67,4 +68,118 @@ test('runner：无 tool 事件时 toolCalls=0（no-output 归因的输入）', a
   assert.ok(res.tail.includes('{"pages"'), '零工具会话的 JSON 尾照常进 tail')
   assert.strictEqual(res.toolCalls, 0)
   assert.ok(res.diag.includes('tools=0'))
+})
+
+// ── dsh-kb#3 缺陷2：精简预设 + 工具收敛 + 上下文预检 ────────────
+
+const LEAN_SCHEMAS = [
+  { name: 'read', description: 'Read a UTF-8 text file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+  { name: 'write', description: 'Create or replace a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+  { name: 'edit', description: 'Edit a file by replacing text', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+  { name: 'glob', description: 'Find files by glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+  { name: 'grep', description: 'Search file contents', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+]
+
+function makeHostCtx({ contextWindow = 128000, extraTools = [], presetBehavior = {} } = {}) {
+  let visibleTools = LEAN_SCHEMAS.concat(extraTools).map((t) => ({ ...t }))
+  const calls = { mounted: [], restricted: [], assembled: 0, unregistered: false }
+  const agentCtx = {
+    get(name) {
+      if (name === 'tools') {
+        return {
+          restrict(filter) {
+            calls.restricted.push(filter)
+            if (filter && Array.isArray(filter.allow)) {
+              const allow = new Set(filter.allow)
+              visibleTools = visibleTools.filter((t) => allow.has(t.name))
+            }
+          },
+        }
+      }
+      if (name === 'systemPrompt') {
+        return {
+          assemble: async () => {
+            calls.assembled++
+            return { sections: [{ name: 'persona', text: '你是 dsh-kb 的知识库加工 bot。' }], contexts: [], tools: visibleTools.map((t) => ({ ...t })) }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const presets = {
+    register: async () => async () => { calls.unregistered = true },
+    resolve: async (id) => {
+      const wanted = id === undefined ? 'standard' : id
+      if (wanted === KB_PRESET_ID && presetBehavior.leanBroken) return { id: wanted, broken: 'boom' }
+      if (wanted === KB_PRESET_ID || wanted === 'standard' || wanted === 'custom') return { id: wanted }
+      throw new Error(`unknown preset: ${wanted}`)
+    },
+    mount: async (ctx, id) => { calls.mounted.push(id); return { id } },
+  }
+  const ctx = {
+    agents: {
+      create: async (opts) => {
+        const agent = {
+          ...fakeAgent({ lateDelayMs: 20 }),
+          ctx: agentCtx,
+        }
+        agent.session = { ...agent.session, agentPreset: null }
+        await opts.setup(agentCtx, agent)
+        return { agent }
+      },
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) },
+    sessions: { flush: async () => {} },
+    get(name) {
+      if (name === 'agentPresets') return presets
+      if (name === 'llm') return { resolveModelInfo: async () => ({ context: { contextWindow } }) }
+      return undefined
+    },
+  }
+  return { ctx, calls, visibleTools: () => visibleTools }
+}
+
+test('runner：默认装配精简预设 dsh-kb-bot，并把全局多余工具收敛到五件套', async () => {
+  const { ctx, calls, visibleTools } = makeHostCtx({
+    extraTools: [{ name: 'mcp__heavy__tool', description: 'noise'.repeat(100), parameters: { type: 'object', properties: {} } }],
+  })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const item = { id: 'dq-lean1', rel: 'raw/lean.md', kbId: 'main' }
+  const res = await run(item, { signal: null, root: ROOT })
+  assert.deepStrictEqual(calls.mounted, [KB_PRESET_ID], '默认应挂插件精简预设')
+  assert.strictEqual(calls.restricted.length, 1, '应调用 tools.restrict 收敛继承的全局工具')
+  assert.deepStrictEqual(calls.restricted[0].allow, LEAN_TOOL_NAMES)
+  assert.deepStrictEqual(visibleTools().map((t) => t.name), LEAN_TOOL_NAMES)
+  assert.ok(calls.assembled >= 2, '收敛前 + 预检各组装一次')
+  assert.ok(res.diag.includes(`preset=${KB_PRESET_ID}`))
+  assert.ok(res.diag.includes('est='), 'diag 应带上下文预估')
+})
+
+test('runner：显式设置自定义预设时优先挂载且不强制收敛', async () => {
+  const { ctx, calls } = makeHostCtx()
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: 'custom' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  await run({ id: 'dq-custom', rel: 'raw/c.md', kbId: 'main' }, { signal: null, root: ROOT })
+  assert.deepStrictEqual(calls.mounted, ['custom'])
+  assert.strictEqual(calls.restricted.length, 0)
+})
+
+test('runner：精简预设不可用时回退宿主默认预设，不误用 restrict', async () => {
+  const { ctx, calls } = makeHostCtx({ presetBehavior: { leanBroken: true } })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  await run({ id: 'dq-fallback', rel: 'raw/f.md', kbId: 'main' }, { signal: null, root: ROOT })
+  assert.deepStrictEqual(calls.mounted, ['standard'])
+  assert.strictEqual(calls.restricted.length, 0)
+})
+
+test('runner：上下文超限抛 ContextLimitError（不进入 followup、不设 sessionId）', async () => {
+  const { ctx, calls } = makeHostCtx({ contextWindow: 512 })
+  const run = createAgentRunner({ ctx, rootAbs: ROOT, readAuto: () => ({ preset: '' }), logger, presetRegistrar: { ready: Promise.resolve(true) } })
+  const item = { id: 'dq-ctx-over', rel: 'raw/huge.md', kbId: 'main' }
+  await assert.rejects(
+    () => run(item, { signal: null, root: ROOT }),
+    (e) => e instanceof queueCore.ContextLimitError && /上下文超限/.test(e.message) && /512/.test(e.message)
+  )
+  assert.strictEqual(item.sessionId, undefined)
+  assert.ok(calls.mounted.includes(KB_PRESET_ID))
 })

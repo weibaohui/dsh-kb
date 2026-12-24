@@ -216,6 +216,20 @@ test('执行器不可用：不计失败、保持 queued、executorDown=true；�
   assert.strictEqual(done.executorDown, false)
 })
 
+test('上下文超限（ContextLimitError）：挂起队列、不消耗尝试次数、保留错误诊断', async (t) => {
+  const { root, ledgerFile } = sandbox(t)
+  const sw = swappableRunner(async () => {
+    throw new queueCore.ContextLimitError('上下文超限（配置错误）：预估请求 ~93000 token 超过预算')
+  })
+  const q = makeQueue({ root, ledgerFile, runner: sw.runner, getLimits: () => ({ timeoutMs: 5000, maxAttempts: 2 }) })
+  q.offer(writeRaw(root, 'ctx.md', '素材'))
+  const snap = await until(() => q.snapshot().executorDown === true && q.snapshot())
+  assert.strictEqual(snap.stats.queued, 1, '超限应保留 queued 等待配置修复')
+  assert.strictEqual(snap.items[0].attempts, 0, '配置错误不得消耗重试次数')
+  assert.ok(snap.lastError.includes('上下文超限'))
+  assert.ok(snap.items[0].error.includes('上下文超限'), '条目应保留可读诊断')
+})
+
 test('暂停语义：paused 时不 pick；恢复后继续', async (t) => {
   const { root, ledgerFile } = sandbox(t)
   const { runner } = swappableRunner(async () => ({ pages: [], summary: '' }))

@@ -38,6 +38,13 @@ const CHUNK_MAX_ITEMS = 200           // 分片数上限（超出则单片变大
 /** 执行器不可用（agents 服务缺失/模型未配置）：不计失败次数，条目保持 queued。 */
 class ExecutorUnavailableError extends Error {}
 
+/**
+ * 上下文预检超限（配置错误）：模型窗口装不下预设工具头 + prompt。
+ * 继承 ExecutorUnavailableError 以复用「不消耗尝试次数、挂起队列」路径：
+ * 用户修正模型/预设后，下一轮扫描或 retry 自动继续。
+ */
+class ContextLimitError extends ExecutorUnavailableError {}
+
 function nowIso() { return new Date().toISOString() }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
 
@@ -573,7 +580,8 @@ function createQueue({ root, rootOf, ledgerFile, runner, logger = { info() {}, w
       // ExecutorUnavailable：不计失败，回 queued，worker 停摆等配置修复
       if (e instanceof ExecutorUnavailableError) {
         clearTimeout(timer)
-        item.status = 'queued'; item.attempts--; item.startedAt = null; item.retryAt = null; item.error = null
+        item.status = 'queued'; item.attempts--; item.startedAt = null; item.retryAt = null
+        item.error = e instanceof ContextLimitError ? String(e.message || e).slice(0, 4000) : null
         executorDown = true; lastError = e.message
         persist()
         return 'down'
@@ -689,7 +697,7 @@ function createQueue({ root, rootOf, ledgerFile, runner, logger = { info() {}, w
 }
 
 module.exports = {
-  createQueue, ExecutorUnavailableError, buildDistillPrompt, buildFeedbackPrompt, extractJsonTail,
+  createQueue, ExecutorUnavailableError, ContextLimitError, buildDistillPrompt, buildFeedbackPrompt, extractJsonTail,
   fingerprint, wikiSnapshot, diffWiki, collectWikiSources, splitMarkdown,
   resolveRouteOverride, sanitizeAutoPatch,
   RETRY_BASE_MS, DONE_KEEP, CHUNK_THRESHOLD, CHUNK_TARGET,
